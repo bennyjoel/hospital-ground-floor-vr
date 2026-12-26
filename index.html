@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Hospital Ground-Floor VR Walkthrough (Meta Quest 3 WebXR)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #0d1218; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #f2f5f7; }
+    canvas { display: block; width: 100%; height: 100%; }
+    #hud {
+      position: fixed; top: 16px; left: 16px; z-index: 10;
+      background: rgba(13, 18, 24, 0.78); backdrop-filter: blur(12px);
+      border: 1px solid rgba(255,255,255,0.14); border-radius: 14px;
+      padding: 12px 14px; max-width: 270px; box-shadow: 0 8px 28px rgba(0,0,0,0.35);
+    }
+    #hud h1 { font-size: 14px; font-weight: 700; letter-spacing: 0.02em; color: #fff; }
+    #hud p { font-size: 11px; color: #9fb0c2; margin-top: 3px; line-height: 1.4; }
+    .rooms { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
+    .btn {
+      background: rgba(255,255,255,0.08); color: #e8eef4; border: 1px solid rgba(255,255,255,0.16);
+      border-radius: 8px; padding: 5px 8px; font-size: 11px; font-weight: 600; cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover, .btn.active { background: #1f7a8c; border-color: #4cc9d8; color: #fff; }
+    #toggles { display: flex; gap: 6px; margin-top: 10px; border-top: 1px solid rgba(255,255,255,0.12); padding-top: 8px; }
+    #status {
+      position: fixed; bottom: 16px; left: 16px; z-index: 10;
+      background: rgba(13, 18, 24, 0.75); border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 10px; padding: 6px 10px; font-size: 11px; color: #9fb0c2;
+    }
+    #loader {
+      position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 12px;
+      background: radial-gradient(circle at 50% 40%, #172330 0%, #0b1015 100%);
+    }
+    .ring { width: 40px; height: 40px; border: 3px solid rgba(255,255,255,0.15); border-top-color: #36b5c4; border-radius: 50%; animation: spin 0.9s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="loader">
+    <div class="ring"></div>
+    <div style="font-size:14px;font-weight:600;">Loading Hospital Ground-Floor VR…</div>
+    <div id="loadMsg" style="font-size:11px;color:#8fa4b8;">Fetching baked GLB & collision map</div>
+  </div>
+
+  <div id="hud">
+    <h1>Hospital Ground Floor · VR</h1>
+    <p>Quest 3: <b>Trigger</b> teleport · <b>Thumbstick</b> snap turn · Desktop: <b>Drag / WASD</b></p>
+    <div class="rooms" id="roomBtns"></div>
+    <div id="toggles">
+      <button class="btn" id="btnRoof">Hide Roof</button>
+      <button class="btn" id="btnReset">Reset View</button>
+    </div>
+  </div>
+
+  <div id="status">Initializing WebXR…</div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+    const statusEl = document.getElementById('status');
+    const loaderEl = document.getElementById('loader');
+    const loadMsg = document.getElementById('loadMsg');
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xcde2f3);
+    scene.fog = new THREE.FogExp2(0xcde2f3, 0.008);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    renderer.xr.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    // VRButton for Meta Quest 3 Browser (free-roam HTTPS WebXR!)
+    const vrBtn = VRButton.createButton(renderer);
+    vrBtn.style.bottom = '16px';
+    document.body.appendChild(vrBtn);
+
+    // Rig carries camera in VR so teleport + snap turn keep player height grounded cleanly
+    const rig = new THREE.Group();
+    scene.add(rig);
+    const camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.08, 180);
+    camera.position.set(0, 1.65, 0);
+    rig.add(camera);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.maxPolarAngle = Math.PI * 0.96;
+
+    // Clean balanced lighting complementing the baked 1024x1024 GI + AO floor lightmap
+    const hemi = new THREE.HemisphereLight(0xf6f9fc, 0x9aa4ae, 1.15);
+    scene.add(hemi);
+    const sun = new THREE.DirectionalLight(0xfff8eb, 1.15);
+    sun.position.set(-16, 26, -12);
+    scene.add(sun);
+
+    // Teleport marker & parabolic aim laser for Quest 3 controllers
+    const marker = new THREE.Mesh(
+      new THREE.RingGeometry(0.24, 0.34, 32).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x2ec4d6, side: THREE.DoubleSide })
+    );
+    marker.visible = false;
+    marker.position.y = 0.03;
+    scene.add(marker);
+
+    const rayGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -5)]);
+    const rayMat = new THREE.LineBasicMaterial({ color: 0x2ec4d6 });
+    const raycaster = new THREE.Raycaster();
+    const tempMatrix = new THREE.Matrix4();
+
+    let meta = null;
+    let floorMesh = null;
+    let roofMeshes = [];
+    let roofVisible = true;
+    let teleportTarget = null;
+    let activePresetIdx = 0;
+
+    function clampToBounds(x, z) {
+      if (!meta) return { x, z };
+      const b = meta.floor_bounds;
+      const pad = 0.35;
+      let cx = Math.max(b.x0 + pad, Math.min(b.x1 - pad, x));
+      let cz = Math.max(b.z0 + pad, Math.min(b.z1 - pad, z));
+      // Push out of exact AutoCAD wall AABBs (prevents clipping in VR & WASD!)
+      for (const [wx0, wx1, wz0, wz1] of meta.walls) {
+        const r = 0.24;
+        if (cx > wx0 - r && cx < wx1 + r && cz > wz0 - r && cz < wz1 + r) {
+          const dl = Math.abs(cx - (wx0 - r));
+          const dr = Math.abs((wx1 + r) - cx);
+          const dt = Math.abs(cz - (wz0 - r));
+          const db = Math.abs((wz1 + r) - cz);
+          const m = Math.min(dl, dr, dt, db);
+          if (m === dl) cx = wx0 - r;
+          else if (m === dr) cx = wx1 + r;
+          else if (m === dt) cz = wz0 - r;
+          else cz = wz1 + r;
+        }
+      }
+      return { x: cx, z: cz };
+    }
+
+    function goToPreset(idx) {
+      const p = meta.presets[idx];
+      if (!p) return;
+      activePresetIdx = idx;
+      if (renderer.xr.isPresenting) {
+        rig.position.set(p.pos[0], 0, p.pos[2]);
+      } else {
+        rig.position.set(0, 0, 0);
+        camera.position.set(p.pos[0], p.pos[1], p.pos[2]);
+        controls.target.set(p.look[0], p.look[1], p.look[2]);
+        controls.update();
+      }
+      document.querySelectorAll('#roomBtns .btn').forEach((b, i) => b.classList.toggle('active', i === idx));
+      statusEl.textContent = `Room: ${p.name} · Scale 1:1 m · WebXR Ready`;
+    }
+
+    // Load collision map + baked hospital GLB
+    Promise.all([
+      fetch('./collision_data.json').then(r => r.json()),
+      new Promise((resolve, reject) => {
+        new GLTFLoader().load('./hospital_ground_floor.glb', resolve, xhr => {
+          if (xhr.total) loadMsg.textContent = `Downloading hospital.glb (${Math.round(xhr.loaded / xhr.total * 100)}%)`;
+        }, reject);
+      })
+    ]).then(([m, gltf]) => {
+      meta = m;
+      const root = gltf.scene;
+      scene.add(root);
+
+      root.traverse(obj => {
+        if (!obj.isMesh) return;
+        const mname = (obj.material && obj.material.name) || '';
+        if (mname === 'BakedTerrazzoFloor') floorMesh = obj;
+        if (mname === 'AcousticCeiling' || mname === 'LEDEmissivePanel') roofMeshes.push(obj);
+      });
+
+      // Build room quick-jump buttons
+      const roomBtns = document.getElementById('roomBtns');
+      meta.presets.forEach((p, idx) => {
+        const b = document.createElement('button');
+        b.className = 'btn' + (idx === 0 ? ' active' : '');
+        b.textContent = p.name;
+        b.onclick = () => goToPreset(idx);
+        roomBtns.appendChild(b);
+      });
+
+      // Roof cutaway toggle (great for showing floor plan top-down to client!)
+      const btnRoof = document.getElementById('btnRoof');
+      btnRoof.onclick = () => {
+        roofVisible = !roofVisible;
+        roofMeshes.forEach(mesh => { mesh.visible = roofVisible; });
+        btnRoof.textContent = roofVisible ? 'Hide Roof' : 'Show Roof';
+      };
+      document.getElementById('btnReset').onclick = () => goToPreset(0);
+
+      goToPreset(0);
+      loaderEl.style.display = 'none';
+      statusEl.textContent = `Loaded · ${meta.walls.length} collision walls · Quest 3 WebXR Ready`;
+    }).catch(err => {
+      loadMsg.textContent = 'Error loading assets: ' + err.message;
+      statusEl.textContent = 'Load failed — serve over HTTP/HTTPS';
+    });
+
+    // WebXR controllers (Quest 3 teleport + snap turn!)
+    const controllers = [0, 1].map(i => {
+      const c = renderer.xr.getController(i);
+      const line = new THREE.Line(rayGeo.clone(), rayMat);
+      c.add(line);
+      c.addEventListener('selectstart', () => {
+        if (teleportTarget) {
+          const p = clampToBounds(teleportTarget.x, teleportTarget.z);
+          rig.position.set(p.x, 0, p.z);
+        }
+      });
+      rig.add(c);
+      return c;
+    });
+
+    let snapCooldown = 0;
+    const keys = {};
+    window.addEventListener('keydown', e => { keys[e.code] = true; });
+    window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+    renderer.xr.addEventListener('sessionstart', () => {
+      document.getElementById('hud').style.display = 'none';
+      const p = meta ? meta.presets[activePresetIdx] : { pos: [1.8, 1.65, 4.1] };
+      rig.position.set(p.pos[0], 0, p.pos[2]);
+      camera.position.set(0, 1.65, 0);
+    });
+    renderer.xr.addEventListener('sessionend', () => {
+      document.getElementById('hud').style.display = 'block';
+    });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    const fwd = new THREE.Vector3();
+    const right = new THREE.Vector3();
+    const clock = new THREE.Clock();
+
+    renderer.setAnimationLoop(() => {
+      const dt = Math.min(clock.getDelta(), 0.05);
+
+      if (renderer.xr.isPresenting && floorMesh) {
+        // Check controller teleport ray against baked floor
+        teleportTarget = null;
+        marker.visible = false;
+        for (const c of controllers) {
+          tempMatrix.identity().extractRotation(c.matrixWorld);
+          raycaster.ray.origin.setFromMatrixPosition(c.matrixWorld);
+          raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tempMatrix);
+          const hits = raycaster.intersectObject(floorMesh, false);
+          if (hits.length > 0 && hits[0].distance < 12.0) {
+            teleportTarget = hits[0].point;
+            marker.position.set(teleportTarget.x, 0.03, teleportTarget.z);
+            marker.visible = true;
+            break;
+          }
+        }
+        // Snap Turn (45 deg) via right thumbstick
+        snapCooldown = Math.max(0, snapCooldown - dt);
+        const session = renderer.xr.getSession();
+        if (session && snapCooldown === 0) {
+          for (const src of session.inputSources) {
+            if (src.gamepad && src.gamepad.axes && src.gamepad.axes.length >= 4) {
+              const ax = src.gamepad.axes[2];
+              if (Math.abs(ax) > 0.72) {
+                rig.rotation.y += (ax > 0 ? -1 : 1) * (Math.PI / 4);
+                snapCooldown = 0.35;
+              }
+            }
+          }
+        }
+      } else {
+        // Smooth desktop WASD navigation with exact wall collision
+        const spd = (keys['ShiftLeft'] ? 5.5 : 3.0) * dt;
+        camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
+        right.crossVectors(fwd, THREE.Object3D.DEFAULT_UP).normalize();
+        let dx = 0, dz = 0;
+        if (keys['KeyW'] || keys['ArrowUp']) { dx += fwd.x * spd; dz += fwd.z * spd; }
+        if (keys['KeyS'] || keys['ArrowDown']) { dx -= fwd.x * spd; dz -= fwd.z * spd; }
+        if (keys['KeyD'] || keys['ArrowRight']) { dx += right.x * spd; dz += right.z * spd; }
+        if (keys['KeyA'] || keys['ArrowLeft']) { dx -= right.x * spd; dz -= right.z * spd; }
+        if (dx !== 0 || dz !== 0) {
+          const cl = clampToBounds(camera.position.x + dx, camera.position.z + dz);
+          const ddx = cl.x - camera.position.x;
+          const ddz = cl.z - camera.position.z;
+          camera.position.x = cl.x; camera.position.z = cl.z;
+          controls.target.x += ddx; controls.target.z += ddz;
+        }
+        controls.update();
+      }
+
+      renderer.render(scene, camera);
+    });
+  </script>
+</body>
+</html>
